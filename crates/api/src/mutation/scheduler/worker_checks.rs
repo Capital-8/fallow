@@ -579,6 +579,7 @@ mod tests {
             static_ids: FxHashSet::default(),
             baseline: Vec::new(),
             file_setup: BTreeMap::new(),
+            foreign_durations: FxHashSet::default(),
         }
     }
 
