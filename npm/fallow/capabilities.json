@@ -6533,8 +6533,10 @@
         "upload-inventory",
         "upload-source-maps",
         "upload-static-findings",
+        "upload-test-intelligence",
         "review-packet",
-        "deployment-changes"
+        "deployment-changes",
+        "test-cost-report"
       ]
     },
     {

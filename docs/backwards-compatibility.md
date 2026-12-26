@@ -1568,7 +1568,7 @@ versions describe those releases.
     `fallow schema rules` prints the rule registry.
   - `fallow ci plan-pr-comment`, `fallow ci post-pr-comment`, `fallow ci post-review` and
     `fallow ci post-check-run` print the step results that the GitHub Action and the GitLab template read.
-  - `fallow coverage review-packet` and `fallow coverage deployment-changes` print the answer of the Fallow Cloud API.
+  - `fallow coverage review-packet`, `fallow coverage deployment-changes`, `fallow coverage test-cost-report`, and `fallow coverage upload-test-intelligence` print the answer or dry-run payload of the Fallow Cloud API.
     The cloud API defines its fields.
   <!-- fallow-output-outside-schema:end -->
   SARIF follows the SARIF 2.1.0 schema.
