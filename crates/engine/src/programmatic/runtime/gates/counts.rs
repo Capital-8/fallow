@@ -148,6 +148,12 @@ pub struct CheckCounts {
     #[serde(default, skip_serializing_if = "is_zero")]
     /// Count of unconsumed workspace exports.
     pub unconsumed_workspace_exports: usize,
+    /// Count of unused package.json #imports keys.
+    #[serde(default)]
+    pub unused_package_imports: usize,
+    /// Count of missing package.json imports/exports targets.
+    #[serde(default)]
+    pub missing_package_targets: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     /// Count of low signal tests.
     pub low_signal_tests: usize,
@@ -309,6 +315,8 @@ impl CheckCounts {
             test_only_exports: results.test_only_exports.len(),
             test_only_files: results.test_only_files.len(),
             unconsumed_workspace_exports: results.unconsumed_workspace_exports.len(),
+            unused_package_imports: results.unused_package_imports.len(),
+            missing_package_targets: results.missing_package_targets.len(),
             low_signal_tests: results.low_signal_tests.len(),
             unused_store_members: results.unused_store_members.len(),
             unprovided_injects: results.unprovided_injects.len(),
@@ -364,6 +372,8 @@ impl CheckCounts {
             test_only_exports: 0,
             test_only_files: 0,
             unconsumed_workspace_exports: 0,
+            unused_package_imports: 0,
+            missing_package_targets: 0,
             low_signal_tests: 0,
             unused_store_members: 0,
             // `fallow_config::RegressionBaseline` has no `unprovided_injects`
@@ -480,6 +490,8 @@ impl CheckCounts {
         push_delta!(test_only_exports);
         push_delta!(test_only_files);
         push_delta!(unconsumed_workspace_exports);
+        push_delta!(unused_package_imports);
+        push_delta!(missing_package_targets);
         push_delta!(low_signal_tests);
         push_delta!(unused_store_members);
         push_delta!(unprovided_injects);
@@ -685,6 +697,8 @@ mod tests {
             test_only_exports: 0,
             test_only_files: 0,
             unconsumed_workspace_exports: 0,
+            unused_package_imports: 0,
+            missing_package_targets: 0,
             low_signal_tests: 0,
             unused_store_members: 0,
             unprovided_injects: 0,
@@ -747,6 +761,8 @@ mod tests {
             test_only_exports: 0,
             test_only_files: 0,
             unconsumed_workspace_exports: 0,
+            unused_package_imports: 0,
+            missing_package_targets: 0,
             low_signal_tests: 0,
             unused_store_members: 0,
             unprovided_injects: 0,
@@ -816,6 +832,8 @@ mod tests {
             test_only_exports: 0,
             test_only_files: 0,
             unconsumed_workspace_exports: 0,
+            unused_package_imports: 0,
+            missing_package_targets: 0,
             low_signal_tests: 0,
             unused_store_members: 0,
             unprovided_injects: 0,
@@ -871,6 +889,8 @@ mod tests {
             test_only_exports: 0,
             test_only_files: 0,
             unconsumed_workspace_exports: 0,
+            unused_package_imports: 0,
+            missing_package_targets: 0,
             low_signal_tests: 0,
             unused_store_members: 1,
             unprovided_injects: 1,
