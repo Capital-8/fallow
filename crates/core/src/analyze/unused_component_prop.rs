@@ -22,7 +22,9 @@ use std::path::Path;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use fallow_types::extract::{ComponentFunction, ComponentPropSource, ModuleInfo};
+use fallow_types::extract::{
+    ComponentFunction, ComponentPropSource, ExportName, ModuleInfo, VisibilityTag,
+};
 
 use crate::discover::FileId;
 use crate::graph::{ModuleGraph, ModuleNode};
@@ -193,7 +195,8 @@ pub struct ReactPropScan {
 ///   component.
 /// - `react_unread_declared_props`: a member of a same-file props type that no
 ///   component of the type destructures or reads. The extractor applies the
-///   abstain rules of this kind, and only `is_exported` applies here.
+///   abstain rules of this kind, and only entry-point / `@public` exposure
+///   applies here.
 ///
 /// React is just another producer of the SAME `unused-component-prop` finding:
 /// it emits into `results.unused_component_props` alongside the Vue arm.
@@ -205,19 +208,22 @@ pub struct ReactPropScan {
 ///   (the `forwardRef<T, Props>` / `memo` imported-interface case, ADR-001), an
 ///   array-pattern param, a computed prop key, or a nested destructure fallow
 ///   cannot flatten with confidence. The whole component abstains.
-/// - `ComponentFunction.is_exported`: a prop on an EXPORTED component is part of
-///   its public contract (consumers pass it; the component need not read it).
-///   The whole component abstains, reusing the public-API posture the
-///   `unrendered-component` / entry-export logic takes. For
-///   `react_unread_declared_props`, one exported component makes the shared
-///   props type abstain, in each source order.
+/// - Entry-point / `@public` exposure: a component exposed by a package or
+///   framework entry point (directly or through a re-export barrel), or tagged
+///   `@public`, is part of the public contract (consumers pass its props; the
+///   component need not read them). An internal component exported from its own
+///   module without any entry point exposing it is treated as private and
+///   judged regardless of export syntax (`export const` vs `export { ... }`).
+///   For `react_unread_declared_props`, one entry-exposed component makes the
+///   shared props type abstain, in each source order.
 #[must_use]
 pub fn find_unused_react_props(
     graph: &ModuleGraph,
     modules: &[ModuleInfo],
     declared_deps: &FxHashSet<String>,
+    public_api_entry_points: &FxHashSet<FileId>,
     line_offsets_by_file: &LineOffsetsMap<'_>,
-    ignore_pattern: Option<&regex::Regex>,
+    config: &fallow_config::ResolvedConfig,
 ) -> ReactPropScan {
     if !declares_react_runtime(declared_deps) {
         return ReactPropScan::default();
@@ -225,6 +231,9 @@ pub fn find_unused_react_props(
 
     let modules_by_id: FxHashMap<FileId, &ModuleInfo> =
         modules.iter().map(|m| (m.file_id, m)).collect();
+    let exposed_entries = entry_point_surface(graph, public_api_entry_points, config);
+    let exposed_origins = collect_exposed_export_names(graph, &exposed_entries);
+    let ignore_pattern = config.unused_component_props_ignore.as_ref();
 
     let mut scan = ReactPropScan::default();
     for node in graph.modules() {
@@ -240,6 +249,7 @@ pub fn find_unused_react_props(
         collect_module_unused_react_props(
             node,
             module,
+            exposed_origins.get(&node.file_id),
             line_offsets_by_file,
             ignore_pattern,
             &mut scan,
@@ -256,9 +266,97 @@ pub fn find_unused_react_props(
     scan
 }
 
+/// Entry points whose exports form an external contract (public package entries
+/// and non-consumer-checked entry points).
+fn entry_point_surface(
+    graph: &ModuleGraph,
+    public_api_entry_points: &FxHashSet<FileId>,
+    config: &fallow_config::ResolvedConfig,
+) -> FxHashSet<FileId> {
+    let is_external_entry = |node: &ModuleNode| {
+        !node.is_consumer_checked() && !config.include_entry_exports_for(&node.path)
+    };
+    let mut entries: FxHashSet<FileId> = graph
+        .modules()
+        .iter()
+        .filter(|node| node.is_entry_point() && is_external_entry(node))
+        .map(|node| node.file_id)
+        .collect();
+    entries.extend(public_api_entry_points.iter().copied().filter(|file_id| {
+        graph
+            .modules()
+            .get(file_id.0 as usize)
+            .is_none_or(is_external_entry)
+    }));
+    entries
+}
+
+/// Direct export names exposed by `entries`, grouped by defining file.
+fn collect_exposed_export_names(
+    graph: &ModuleGraph,
+    entries: &FxHashSet<FileId>,
+) -> FxHashMap<FileId, FxHashSet<String>> {
+    let mut by_file: FxHashMap<FileId, FxHashSet<String>> = FxHashMap::default();
+    for origin in graph.public_export_origins(entries) {
+        by_file
+            .entry(origin.file_id())
+            .or_default()
+            .insert(origin.export_name().to_string());
+    }
+    by_file
+}
+
+enum ExposedComponents<'a> {
+    /// An anonymous default export (`export default memo(Card)`) is exposed by
+    /// an entry point, so any component in the module may be public API.
+    All,
+    /// Local component names exposed by an entry point or `@public`.
+    Named(FxHashSet<&'a str>),
+}
+
+impl ExposedComponents<'_> {
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Named(names) => names.contains(name),
+        }
+    }
+}
+
+fn export_name_str(name: &ExportName) -> &str {
+    match name {
+        ExportName::Named(n) => n.as_str(),
+        ExportName::Default => "default",
+    }
+}
+
+fn exposed_react_components<'a>(
+    module: &'a ModuleInfo,
+    exposed_names: Option<&FxHashSet<String>>,
+) -> ExposedComponents<'a> {
+    let mut names: FxHashSet<&'a str> = FxHashSet::default();
+    for export in module.exports.iter() {
+        if export.is_type_only() {
+            continue;
+        }
+        let is_exposed = export.visibility == VisibilityTag::Public
+            || exposed_names.is_some_and(|set| set.contains(export_name_str(&export.name)));
+        if !is_exposed {
+            continue;
+        }
+        if let Some(local) = export.local_name() {
+            names.insert(local);
+        } else if export.name == ExportName::Default {
+            return ExposedComponents::All;
+        }
+    }
+    ExposedComponents::Named(names)
+}
+
 fn collect_module_unused_react_props(
     node: &ModuleNode,
     module: &ModuleInfo,
+    exposed_names: Option<&FxHashSet<String>>,
     line_offsets_by_file: &LineOffsetsMap<'_>,
     ignore_pattern: Option<&regex::Regex>,
     scan: &mut ReactPropScan,
@@ -271,18 +369,22 @@ fn collect_module_unused_react_props(
         return;
     }
 
-    let abstained = react_components(module, |c| c.has_unharvestable_props || c.is_exported);
-    let exported = react_components(module, |c| c.is_exported);
+    let exposed = exposed_react_components(module, exposed_names);
+    if matches!(exposed, ExposedComponents::All) {
+        return;
+    }
+    let unharvestable = react_components(module, |c| c.has_unharvestable_props);
     let destructured = module.react_props().iter().filter(|prop| {
         prop.source == ComponentPropSource::Binding
             && !prop.used_in_script
-            && !abstained.contains(prop.component.as_str())
+            && !unharvestable.contains(prop.component.as_str())
+            && !exposed.contains(prop.component.as_str())
     });
     let declared = module.react_unread_declared_props().iter().filter(|prop| {
         !prop
             .type_components
             .iter()
-            .any(|component| exported.contains(component.as_str()))
+            .any(|component| exposed.contains(component.as_str()))
     });
     let unread = destructured
         .map(|prop| (&prop.component, &prop.name, &prop.local, prop.span_start))

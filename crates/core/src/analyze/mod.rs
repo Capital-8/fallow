@@ -1090,8 +1090,9 @@ fn append_react_unused_component_prop_findings(input: &mut FrameworkSpecificFind
         input.graph,
         input.modules,
         input.declared_deps,
+        input.public_api_entry_points,
         input.line_offsets_by_file,
-        input.config.unused_component_props_ignore.as_ref(),
+        input.config,
     );
     input.results.unused_component_props_exempted += react.exempted;
     if react.components_scanned > 0 {
