@@ -255,6 +255,7 @@ fn empty_result() -> RunResult {
         unhandled_errors: Vec::new(),
         loop_timeout: false,
         worker_mode: None,
+        worker_runs: Vec::new(),
         isolated_after_pass: false,
         shared_process: false,
     }

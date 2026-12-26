@@ -325,10 +325,21 @@ test("resets counter", () => {
         const second = await runSubsetA();
         assert.equal(second.status, "survived", JSON.stringify(second));
         assert.equal(second.worker_mode, "isolated", JSON.stringify(second));
+        assert.deepEqual(
+          second.worker_runs.map((entry) => entry.worker_mode),
+          ["reused", "isolated"],
+          JSON.stringify(second),
+        );
+        assert.equal(
+          second.duration_ms,
+          second.worker_runs.reduce((sum, entry) => sum + entry.duration_ms, 0),
+          JSON.stringify(second),
+        );
         // The stale process was recycled, so the next run succeeds in a fresh reused process.
         const third = await runSubsetA();
         assert.equal(third.status, "survived", JSON.stringify(third));
         assert.equal(third.worker_mode, "reused", JSON.stringify(third));
+        assert.equal(third.worker_runs, undefined, JSON.stringify(third));
       } finally {
         companion.stop();
         fixture.cleanup();
@@ -362,7 +373,24 @@ test("resets counter", () => {
       assert.equal(first.status, "survived", JSON.stringify(first));
       const later = await reuse.run("m40", [MEMO], { worker_mode: "reused" });
       assert.equal(later.status, "killed", JSON.stringify(later));
+      assert.equal(later.worker_runs, undefined, JSON.stringify(later));
       assert.equal(new Set(pidsOf(pidLog)).size, 1, "both runs used one reused process");
+      const confirmed = await reuse.run("m40", [MEMO], {
+        worker_mode: "reused",
+        confirm_reused_kills: true,
+      });
+      assert.equal(confirmed.status, "killed", JSON.stringify(confirmed));
+      assert.equal(confirmed.worker_mode, "reused", JSON.stringify(confirmed));
+      assert.deepEqual(
+        confirmed.worker_runs.map((entry) => entry.worker_mode),
+        ["reused", "isolated"],
+        JSON.stringify(confirmed),
+      );
+      assert.equal(
+        confirmed.duration_ms,
+        confirmed.worker_runs.reduce((sum, entry) => sum + entry.duration_ms, 0),
+        JSON.stringify(confirmed),
+      );
     });
 
     test("a module that fails on a second load allows only the shared mode", async () => {

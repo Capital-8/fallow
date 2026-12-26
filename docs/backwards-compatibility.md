@@ -2,6 +2,13 @@
 
 Starting with v1.0, fallow follows [semantic versioning](https://semver.org/).
 
+## Vitest confirmation runs in `worker_modes` and `duration_ms` in v4.1 (2026-12-26)
+
+When the Vitest companion repeats a mutant run inside one request (for example an isolated confirmation run after a reused-worker kill), the `run_result` adds the optional `worker_runs` array listing each execution's `worker_mode` and `duration_ms`, and `run_result.duration_ms` sums all executions of the request.
+
+- `runner.worker_modes` now tallies each execution under its own worker mode (`isolated`, `shared`, or `reused`) instead of hiding confirmation runs under the deciding run's mode.
+- The `worker_mode` field on `run_result` keeps the deciding run's mode, and `worker_runs` is omitted when a request executes once. No `schema_version` moves.
+
 ## Optional `contractConsumers` configuration in v4.1 (2026-12-26)
 
 `FallowConfig` adds an optional `contractConsumers` array (default `[]`).

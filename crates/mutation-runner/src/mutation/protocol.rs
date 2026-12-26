@@ -458,6 +458,11 @@ pub struct RunResult {
     /// has one mode leaves it out.
     #[serde(default)]
     pub worker_mode: Option<RunWorkerMode>,
+    /// Each individual runner execution when the companion repeated the run
+    /// inside one request (for example an isolated confirmation run after a
+    /// reused-worker kill). Empty when the request executed once.
+    #[serde(default)]
+    pub worker_runs: Vec<WorkerRun>,
     /// True when a process of more than one test file passed and the status
     /// comes from the runs of each file alone that `isolate_passing_batches`
     /// asked for.
@@ -467,6 +472,13 @@ pub struct RunResult {
     /// `share_process` allowed. A run of each file alone must confirm it.
     #[serde(default)]
     pub shared_process: bool,
+}
+
+/// One runner execution inside a `run` request that repeated the tests.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct WorkerRun {
+    pub worker_mode: RunWorkerMode,
+    pub duration_ms: f64,
 }
 
 /// How a run used worker processes.

@@ -3197,10 +3197,11 @@ tests, and the second request of the target mode. A run with no mutant (a
 control run) does not count. A request that the watchdog stops gives no
 `run_result` and does not count.
 
-The companion can repeat a shared run inside one request, for example in
-isolated workers after a kill in a later test file. That request counts one
-time, in the mode of the run that gave its result. Its `duration_ms` includes
-the repeat.
+The companion can repeat a shared or reused run inside one request, for
+example in isolated workers to confirm a kill in a later test file or after
+switching file sets. Each execution counts in `runner.worker_modes` under its
+own worker mode and run time, and `duration_ms` on the mutant result includes
+all executions of the request.
 
 The object is absent when no mutant run stated a mode and no check ran: the
 runner is `node:test` or `bun test`, the result cache or the journal gave
