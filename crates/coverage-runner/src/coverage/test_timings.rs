@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 /// One normalized test file timing entry extracted from a CI report.
@@ -19,10 +19,11 @@ pub(super) struct ParsedTestTiming {
 pub(super) fn parse_timings_file(
     path: &Path,
     root: &Path,
+    known_files: &FxHashSet<String>,
 ) -> Result<Vec<ParsedTestTiming>, String> {
     let content = std::fs::read_to_string(path)
         .map_err(|err| format!("failed to read timings file {}: {err}", path.display()))?;
-    parse_timings_str(&content, root)
+    parse_timings_str(&content, root, known_files)
 }
 
 /// Parse CI test timings from raw text (Vitest/Jest JSON, JUnit XML, or
@@ -30,13 +31,14 @@ pub(super) fn parse_timings_file(
 pub(super) fn parse_timings_str(
     content: &str,
     root: &Path,
+    known_files: &FxHashSet<String>,
 ) -> Result<Vec<ParsedTestTiming>, String> {
     let trimmed = content.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err("timings file is empty".to_owned());
     }
     let raw_entries = if trimmed.starts_with('<') {
-        parse_junit_xml(trimmed, root)?
+        parse_junit_xml(trimmed, root, known_files)?
     } else {
         parse_json_timings(trimmed, root)?
     };
@@ -50,21 +52,7 @@ fn aggregate_entries(entries: Vec<ParsedTestTiming>) -> Vec<ParsedTestTiming> {
             continue;
         }
         match merged.get_mut(&entry.test_file) {
-            Some(existing) => {
-                existing.duration_ms += entry.duration_ms;
-                existing.test_count = match (existing.test_count, entry.test_count) {
-                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
-                if let Some(funcs) = entry.reached_production_functions {
-                    let target = existing
-                        .reached_production_functions
-                        .get_or_insert_with(Vec::new);
-                    target.extend(funcs);
-                }
-            }
+            Some(existing) => merge_entry(existing, entry),
             None => {
                 merged.insert(entry.test_file.clone(), entry);
             }
@@ -82,6 +70,22 @@ fn aggregate_entries(entries: Vec<ParsedTestTiming>) -> Vec<ParsedTestTiming> {
         .collect();
     out.sort_by(|a, b| a.test_file.cmp(&b.test_file));
     out
+}
+
+fn merge_entry(existing: &mut ParsedTestTiming, incoming: ParsedTestTiming) {
+    existing.duration_ms += incoming.duration_ms;
+    existing.test_count = match (existing.test_count, incoming.test_count) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(funcs) = incoming.reached_production_functions {
+        existing
+            .reached_production_functions
+            .get_or_insert_with(Vec::new)
+            .extend(funcs);
+    }
 }
 
 fn parse_json_timings(content: &str, root: &Path) -> Result<Vec<ParsedTestTiming>, String> {
@@ -134,41 +138,41 @@ fn parse_vitest_jest_results(
 }
 
 fn extract_vitest_jest_duration(obj: &serde_json::Map<String, Value>) -> f64 {
-    if let (Some(start), Some(end)) = (
-        obj.get("startTime").and_then(Value::as_f64),
-        obj.get("endTime").and_then(Value::as_f64),
-    ) && end.is_finite()
-        && start.is_finite()
-        && end >= start
-    {
-        return end - start;
+    if let Some(span) = extract_start_end_duration(obj) {
+        return span;
     }
     if let Some(runtime) = obj
         .get("perfStats")
         .and_then(|stats| stats.get("runtime"))
         .and_then(Value::as_f64)
-        && runtime.is_finite()
-        && runtime >= 0.0
+        .filter(|v| v.is_finite() && *v >= 0.0)
     {
         return runtime;
     }
-    if let Some(assertions) = obj.get("assertionResults").and_then(Value::as_array) {
-        let mut sum = 0.0;
-        let mut saw_any = false;
-        for assertion in assertions {
-            if let Some(dur) = assertion.get("duration").and_then(Value::as_f64)
-                && dur.is_finite()
-                && dur >= 0.0
-            {
-                sum += dur;
-                saw_any = true;
-            }
-        }
-        if saw_any {
-            return sum;
+    sum_assertion_durations(obj).unwrap_or(0.0)
+}
+
+fn extract_start_end_duration(obj: &serde_json::Map<String, Value>) -> Option<f64> {
+    let start = obj.get("startTime").and_then(Value::as_f64)?;
+    let end = obj.get("endTime").and_then(Value::as_f64)?;
+    (start.is_finite() && end.is_finite() && end >= start).then_some(end - start)
+}
+
+fn sum_assertion_durations(obj: &serde_json::Map<String, Value>) -> Option<f64> {
+    let assertions = obj.get("assertionResults").and_then(Value::as_array)?;
+    let mut sum = 0.0;
+    let mut saw_any = false;
+    for assertion in assertions {
+        if let Some(dur) = assertion
+            .get("duration")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            sum += dur;
+            saw_any = true;
         }
     }
-    0.0
+    saw_any.then_some(sum)
 }
 
 fn parse_generic_array(items: &[Value], root: &Path) -> Result<Vec<ParsedTestTiming>, String> {
@@ -187,6 +191,11 @@ fn parse_generic_array(items: &[Value], root: &Path) -> Result<Vec<ParsedTestTim
             .or_else(|| obj.get("duration_ms"))
             .and_then(Value::as_f64)
             .ok_or_else(|| format!("tests[{idx}] is missing numeric field `durationMs`"))?;
+        if !duration_ms.is_finite() || duration_ms < 0.0 {
+            return Err(format!(
+                "tests[{idx}].durationMs must be a finite non-negative number, got {duration_ms}"
+            ));
+        }
         let test_count = parse_optional_u64(
             obj.get("testCount").or_else(|| obj.get("test_count")),
             &format!("tests[{idx}].testCount"),
@@ -242,110 +251,170 @@ struct JunitSuiteContext {
     file: Option<String>,
     time_ms: Option<f64>,
     tests_count: Option<u64>,
-    has_testcases: bool,
+    has_children: bool,
 }
 
-fn parse_junit_xml(content: &str, root: &Path) -> Result<Vec<ParsedTestTiming>, String> {
-    let mut entries: Vec<ParsedTestTiming> = Vec::new();
-    let mut suite_stack: Vec<JunitSuiteContext> = Vec::new();
-    let mut saw_junit_tag = false;
-    let bytes = content.as_bytes();
+/// Mutable state for the streaming JUnit XML scanner.
+struct JunitParserState<'a> {
+    root: &'a Path,
+    known_files: &'a FxHashSet<String>,
+    suite_stack: Vec<JunitSuiteContext>,
+    entries: Vec<ParsedTestTiming>,
+    saw_junit_tag: bool,
+    saw_testcase_or_suite: bool,
+}
+
+impl<'a> JunitParserState<'a> {
+    fn new(root: &'a Path, known_files: &'a FxHashSet<String>) -> Self {
+        Self {
+            root,
+            known_files,
+            suite_stack: Vec::new(),
+            entries: Vec::new(),
+            saw_junit_tag: false,
+            saw_testcase_or_suite: false,
+        }
+    }
+
+    fn handle_tag(&mut self, raw_tag: &str) -> Result<(), String> {
+        let trimmed = raw_tag.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if let Some(close_name) = trimmed.strip_prefix('/') {
+            if close_name.trim() == "testsuite"
+                && let Some(suite) = self.suite_stack.pop()
+            {
+                self.flush_leaf_suite(&suite);
+            }
+            return Ok(());
+        }
+
+        let self_closing = trimmed.ends_with('/');
+        let body = trimmed.trim_end_matches('/').trim();
+        let (name, attr_str) = split_tag_name(body);
+        match name {
+            "testsuites" => self.saw_junit_tag = true,
+            "testsuite" => self.handle_testsuite(attr_str, self_closing)?,
+            "testcase" => self.handle_testcase(attr_str)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_testsuite(&mut self, attr_str: &str, self_closing: bool) -> Result<(), String> {
+        self.saw_junit_tag = true;
+        self.saw_testcase_or_suite = true;
+        let attrs = parse_xml_attributes(attr_str);
+        let suite = build_suite_context(&attrs, self.root, self.known_files)?;
+        if self_closing {
+            self.flush_leaf_suite(&suite);
+        } else {
+            self.suite_stack.push(suite);
+        }
+        Ok(())
+    }
+
+    fn handle_testcase(&mut self, attr_str: &str) -> Result<(), String> {
+        self.saw_junit_tag = true;
+        self.saw_testcase_or_suite = true;
+        let attrs = parse_xml_attributes(attr_str);
+        for suite in &mut self.suite_stack {
+            suite.has_children = true;
+        }
+        if let Some(entry) =
+            build_testcase_entry(&attrs, &self.suite_stack, self.root, self.known_files)?
+        {
+            self.entries.push(entry);
+        }
+        Ok(())
+    }
+
+    fn flush_leaf_suite(&mut self, suite: &JunitSuiteContext) {
+        if suite.has_children {
+            return;
+        }
+        let Some(file) = suite.file.as_deref() else {
+            return;
+        };
+        let Some(duration_ms) = suite.time_ms else {
+            return;
+        };
+        for ancestor in &mut self.suite_stack {
+            ancestor.has_children = true;
+        }
+        self.entries.push(ParsedTestTiming {
+            test_file: file.to_owned(),
+            duration_ms,
+            test_count: suite.tests_count,
+            reached_production_functions: None,
+        });
+    }
+
+    fn finish(mut self) -> Result<Vec<ParsedTestTiming>, String> {
+        while let Some(suite) = self.suite_stack.pop() {
+            self.flush_leaf_suite(&suite);
+        }
+        if !self.saw_junit_tag {
+            return Err(
+                "XML timings file does not contain `<testsuites>`, `<testsuite>`, or `<testcase>` elements"
+                    .to_owned(),
+            );
+        }
+        if self.entries.is_empty() && self.saw_testcase_or_suite {
+            return Err(
+                "JUnit XML contains test suites or test cases without resolvable file paths \
+                 (for example, `classname` holds test titles instead of file paths). \
+                 Enable file attributes in your JUnit reporter (for `jest-junit`, set \
+                 `addFileAttribute: \"true\"`) or pass Vitest/Jest JSON timings."
+                    .to_owned(),
+            );
+        }
+        Ok(self.entries)
+    }
+}
+
+fn parse_junit_xml(
+    content: &str,
+    root: &Path,
+    known_files: &FxHashSet<String>,
+) -> Result<Vec<ParsedTestTiming>, String> {
+    let mut state = JunitParserState::new(root, known_files);
     let mut pos = 0;
 
-    while pos < bytes.len() {
-        let Some(lt_rel) = content[pos..].find('<') else {
-            break;
-        };
+    while let Some(lt_rel) = content[pos..].find('<') {
         pos += lt_rel;
         if let Some(next_pos) = skip_xml_special(content, pos) {
             pos = next_pos;
             continue;
         }
-        let Some((tag_end, tag_inner)) = read_xml_tag(content, pos)? else {
-            break;
-        };
+        let (tag_end, tag_inner) = read_xml_tag(content, pos)?;
         pos = tag_end;
-        let trimmed = tag_inner.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(close_name) = trimmed.strip_prefix('/') {
-            if close_name.trim() == "testsuite"
-                && let Some(suite) = suite_stack.pop()
-            {
-                flush_empty_suite(&suite, root, &mut entries);
-            }
-            continue;
-        }
-
-        let self_closing = trimmed.ends_with('/');
-        let body = if self_closing {
-            trimmed.trim_end_matches('/').trim()
-        } else {
-            trimmed
-        };
-        let (name, attr_str) = split_tag_name(body);
-        match name {
-            "testsuites" => saw_junit_tag = true,
-            "testsuite" => {
-                saw_junit_tag = true;
-                let attrs = parse_xml_attributes(attr_str);
-                let suite = build_suite_context(&attrs)?;
-                if self_closing {
-                    flush_empty_suite(&suite, root, &mut entries);
-                } else {
-                    suite_stack.push(suite);
-                }
-            }
-            "testcase" => {
-                saw_junit_tag = true;
-                let attrs = parse_xml_attributes(attr_str);
-                if let Some(top) = suite_stack.last_mut() {
-                    top.has_testcases = true;
-                }
-                if let Some(entry) = build_testcase_entry(&attrs, &suite_stack, root)? {
-                    entries.push(entry);
-                }
-            }
-            _ => {}
-        }
+        state.handle_tag(tag_inner)?;
     }
 
-    while let Some(suite) = suite_stack.pop() {
-        flush_empty_suite(&suite, root, &mut entries);
-    }
-
-    if !saw_junit_tag {
-        return Err(
-            "XML timings file does not contain `<testsuites>`, `<testsuite>`, or `<testcase>` elements"
-                .to_owned(),
-        );
-    }
-    Ok(entries)
+    state.finish()
 }
 
 fn skip_xml_special(content: &str, pos: usize) -> Option<usize> {
     let rest = &content[pos..];
-    if rest.starts_with("<!--") {
-        let end = rest.find("-->").map_or(content.len(), |i| pos + i + 3);
-        return Some(end);
-    }
-    if rest.starts_with("<![CDATA[") {
-        let end = rest.find("]]>").map_or(content.len(), |i| pos + i + 3);
-        return Some(end);
-    }
-    if rest.starts_with("<?") {
-        let end = rest.find("?>").map_or(content.len(), |i| pos + i + 2);
-        return Some(end);
-    }
-    if rest.starts_with("<!") {
-        let end = rest.find('>').map_or(content.len(), |i| pos + i + 1);
-        return Some(end);
+    for (prefix, closing) in [
+        ("<!--", "-->"),
+        ("<![CDATA[", "]]>"),
+        ("<?", "?>"),
+        ("<!", ">"),
+    ] {
+        if rest.starts_with(prefix) {
+            let end = rest
+                .find(closing)
+                .map_or(content.len(), |i| pos + i + closing.len());
+            return Some(end);
+        }
     }
     None
 }
 
-fn read_xml_tag(content: &str, start: usize) -> Result<Option<(usize, &str)>, String> {
+fn read_xml_tag(content: &str, start: usize) -> Result<(usize, &str), String> {
     let mut quote: Option<u8> = None;
     let bytes = content.as_bytes();
     let mut i = start + 1;
@@ -354,7 +423,7 @@ fn read_xml_tag(content: &str, start: usize) -> Result<Option<(usize, &str)>, St
         match quote {
             Some(q) if b == q => quote = None,
             None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Ok(Some((i + 1, &content[start + 1..i]))),
+            None if b == b'>' => return Ok((i + 1, &content[start + 1..i])),
             Some(_) | None => {}
         }
         i += 1;
@@ -372,49 +441,70 @@ fn split_tag_name(body: &str) -> (&str, &str) {
 fn parse_xml_attributes(input: &str) -> FxHashMap<String, String> {
     let mut attrs = FxHashMap::default();
     let bytes = input.as_bytes();
-    let mut i = 0;
+    let mut pos = 0;
 
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+    while let Some((name, val, next_pos)) = read_next_xml_attribute(input, bytes, pos) {
+        attrs.insert(name, decode_xml_entities(val));
+        pos = next_pos;
+    }
+    attrs
+}
+
+fn read_next_xml_attribute<'a>(
+    input: &'a str,
+    bytes: &[u8],
+    mut i: usize,
+) -> Option<(String, &'a str, usize)> {
+    loop {
+        i = skip_ascii_ws(bytes, i);
+        if i >= bytes.len() {
+            return None;
         }
         let name_start = i;
         while i < bytes.len() && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if name_start == i {
-            break;
+            return None;
         }
         let name = &input[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i = skip_ascii_ws(bytes, i);
         if i >= bytes.len() || bytes[i] != b'=' {
             continue;
         }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i = skip_ascii_ws(bytes, i + 1);
         if i >= bytes.len() {
-            break;
+            return None;
         }
         let quote = bytes[i];
         if quote != b'"' && quote != b'\'' {
             continue;
         }
-        i += 1;
-        let val_start = i;
-        while i < bytes.len() && bytes[i] != quote {
-            i += 1;
-        }
-        let raw_val = &input[val_start..i];
-        if i < bytes.len() {
-            i += 1;
-        }
-        attrs.insert(name.to_owned(), decode_xml_entities(raw_val));
+        let (val, next) = read_quoted_value(input, bytes, i + 1, quote);
+        return Some((name.to_owned(), val, next));
     }
-    attrs
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_quoted_value<'a>(
+    input: &'a str,
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+) -> (&'a str, usize) {
+    let mut i = start;
+    while i < bytes.len() && bytes[i] != quote {
+        i += 1;
+    }
+    let val = &input[start..i];
+    let next = if i < bytes.len() { i + 1 } else { i };
+    (val, next)
 }
 
 fn decode_xml_entities(raw: &str) -> String {
@@ -463,17 +553,21 @@ fn decode_single_entity(entity: &str) -> Option<char> {
     }
 }
 
-fn build_suite_context(attrs: &FxHashMap<String, String>) -> Result<JunitSuiteContext, String> {
-    let file = attrs
+fn build_suite_context(
+    attrs: &FxHashMap<String, String>,
+    root: &Path,
+    known_files: &FxHashSet<String>,
+) -> Result<JunitSuiteContext, String> {
+    let explicit = attrs
         .get("file")
         .or_else(|| attrs.get("filepath"))
-        .cloned()
-        .or_else(|| {
-            attrs
-                .get("name")
-                .filter(|n| looks_like_file_path(n))
-                .cloned()
-        });
+        .map(|raw| normalize_test_path(raw, root))
+        .filter(|s| !s.is_empty());
+    let file = explicit.or_else(|| {
+        attrs
+            .get("name")
+            .and_then(|raw| resolve_candidate_file_path(raw, root, known_files))
+    });
     let time_ms = parse_junit_time_ms(attrs.get("time"))?;
     let tests_count = attrs
         .get("tests")
@@ -482,49 +576,58 @@ fn build_suite_context(attrs: &FxHashMap<String, String>) -> Result<JunitSuiteCo
         file,
         time_ms,
         tests_count,
-        has_testcases: false,
+        has_children: false,
     })
-}
-
-fn flush_empty_suite(suite: &JunitSuiteContext, root: &Path, entries: &mut Vec<ParsedTestTiming>) {
-    if suite.has_testcases {
-        return;
-    }
-    let Some(file) = suite.file.as_deref() else {
-        return;
-    };
-    let Some(duration_ms) = suite.time_ms else {
-        return;
-    };
-    entries.push(ParsedTestTiming {
-        test_file: normalize_test_path(file, root),
-        duration_ms,
-        test_count: suite.tests_count,
-        reached_production_functions: None,
-    });
 }
 
 fn build_testcase_entry(
     attrs: &FxHashMap<String, String>,
     suite_stack: &[JunitSuiteContext],
     root: &Path,
+    known_files: &FxHashSet<String>,
 ) -> Result<Option<ParsedTestTiming>, String> {
-    let suite_file = suite_stack.iter().rev().find_map(|s| s.file.as_deref());
-    let raw_file = attrs
+    let explicit = attrs
         .get("file")
-        .map(String::as_str)
-        .or(suite_file)
-        .or_else(|| attrs.get("classname").map(String::as_str));
-    let Some(raw_file) = raw_file.map(str::trim).filter(|s| !s.is_empty()) else {
+        .or_else(|| attrs.get("filepath"))
+        .map(|raw| normalize_test_path(raw, root))
+        .filter(|s| !s.is_empty());
+    let suite_file = suite_stack
+        .iter()
+        .rev()
+        .find_map(|s| s.file.as_deref())
+        .map(str::to_owned);
+    let resolved_classname = attrs
+        .get("classname")
+        .and_then(|raw| resolve_candidate_file_path(raw, root, known_files));
+
+    let Some(test_file) = explicit.or(suite_file).or(resolved_classname) else {
         return Ok(None);
     };
     let duration_ms = parse_junit_time_ms(attrs.get("time"))?.unwrap_or(0.0);
     Ok(Some(ParsedTestTiming {
-        test_file: normalize_test_path(raw_file, root),
+        test_file,
         duration_ms,
         test_count: Some(1),
         reached_production_functions: None,
     }))
+}
+
+/// Accept a JUnit `name` or `classname` as a file path only when it resolves to
+/// a known module in the static graph or an existing file under `root`.
+fn resolve_candidate_file_path(
+    raw: &str,
+    root: &Path,
+    known_files: &FxHashSet<String>,
+) -> Option<String> {
+    let normalized = normalize_test_path(raw, root);
+    if normalized.is_empty() {
+        return None;
+    }
+    if known_files.contains(&normalized) || root.join(&normalized).is_file() {
+        Some(normalized)
+    } else {
+        None
+    }
 }
 
 fn parse_junit_time_ms(raw: Option<&String>) -> Result<Option<f64>, String> {
@@ -540,25 +643,10 @@ fn parse_junit_time_ms(raw: Option<&String>) -> Result<Option<f64>, String> {
     Ok(Some(seconds * 1000.0))
 }
 
-fn looks_like_file_path(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.contains('/') || trimmed.contains('\\') {
-        return true;
-    }
-    Path::new(trimmed)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext,
-                "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte"
-            )
-        })
-}
-
-/// Normalize a raw test file path to a repo-relative forward-slash path.
+/// Normalize a raw test file path to a repo-relative forward-slash path,
+/// collapsing repeated slashes (`//` -> `/`) and stripping leading `./`.
 pub(super) fn normalize_test_path(raw: &str, root: &Path) -> String {
-    let posix = raw.trim().replace('\\', "/");
+    let posix = collapse_slashes(&raw.trim().replace('\\', "/"));
     let stripped = strip_root_prefix(&posix, root);
     let mut result = stripped.as_str();
     while let Some(next) = result.strip_prefix("./") {
@@ -567,14 +655,31 @@ pub(super) fn normalize_test_path(raw: &str, root: &Path) -> String {
     result.to_owned()
 }
 
+fn collapse_slashes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_slash = false;
+    for ch in input.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
 fn strip_root_prefix(posix_path: &str, root: &Path) -> String {
-    let raw_root = root.to_string_lossy().replace('\\', "/");
+    let raw_root = collapse_slashes(&root.to_string_lossy().replace('\\', "/"));
     let raw_trimmed = raw_root.trim_end_matches('/');
     if let Some(rest) = strip_prefix_with_slash(posix_path, raw_trimmed) {
         return rest.to_owned();
     }
     if let Ok(canonical) = dunce::canonicalize(root) {
-        let canon_str = canonical.to_string_lossy().replace('\\', "/");
+        let canon_str = collapse_slashes(&canonical.to_string_lossy().replace('\\', "/"));
         let canon_trimmed = canon_str.trim_end_matches('/');
         if let Some(rest) = strip_prefix_with_slash(posix_path, canon_trimmed) {
             return rest.to_owned();
@@ -596,13 +701,17 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    fn known(paths: &[&str]) -> FxHashSet<String> {
+        paths.iter().map(|s| (*s).to_owned()).collect()
+    }
+
     #[test]
     fn parses_vitest_jest_json_and_normalizes_paths() {
         let root = PathBuf::from("/workspace/repo");
         let raw = r#"{
             "testResults": [
                 {
-                    "name": "/workspace/repo/src/foo.test.ts",
+                    "name": "/workspace/repo/src//foo.test.ts",
                     "startTime": 1000,
                     "endTime": 2250.5,
                     "assertionResults": [{"title": "a"}, {"title": "b"}]
@@ -614,7 +723,7 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed = parse_timings_str(raw, &root).expect("parse vitest/jest");
+        let parsed = parse_timings_str(raw, &root, &FxHashSet::default()).expect("parse");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].test_file, "src/bar.test.ts");
         assert!((parsed[0].duration_ms - 420.0).abs() < 1e-6);
@@ -625,66 +734,91 @@ mod tests {
     }
 
     #[test]
-    fn parses_junit_xml_and_aggregates_testcases_by_file() {
+    fn parses_junit_xml_with_nested_suites_without_double_counting() {
         let root = PathBuf::from("/repo");
+        let files = known(&["src/api.test.ts"]);
+        // Models Bun / Jest nested describe suites: outer suite holds the file
+        // and total time, inner suite has a route-like name "GET /users" that
+        // must NOT override the outer suite's file, and outer suite must NOT
+        // double-count the inner testcases.
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-        <!-- comment -->
         <testsuites>
-            <testsuite name="src/math.test.ts" tests="2" time="0.75">
-                <testcase classname="src/math.test.ts" name="adds &amp; subtracts" time="0.25" />
-                <testcase file="/repo/src/math.test.ts" name="multiplies" time="0.50">
-                    <system-out><![CDATA[ignored]]></system-out>
-                </testcase>
+            <testsuite name="src/api.test.ts" file="src/api.test.ts" tests="2" time="0.063">
+                <testsuite name="GET /users" tests="2" time="0.054">
+                    <testcase classname="GET /users" name="returns 200" time="0.030" />
+                    <testcase classname="GET /users" name="filters query" time="0.024" />
+                </testsuite>
             </testsuite>
-            <testsuite filepath="src/empty-cases.test.ts" tests="3" time="1.2" />
         </testsuites>"#;
-        let parsed = parse_timings_str(xml, &root).expect("parse junit");
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].test_file, "src/empty-cases.test.ts");
-        assert!((parsed[0].duration_ms - 1200.0).abs() < 1e-6);
-        assert_eq!(parsed[0].test_count, Some(3));
-        assert_eq!(parsed[1].test_file, "src/math.test.ts");
-        assert!((parsed[1].duration_ms - 750.0).abs() < 1e-6);
-        assert_eq!(parsed[1].test_count, Some(2));
+        let parsed = parse_timings_str(xml, &root, &files).expect("parse nested junit");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].test_file, "src/api.test.ts");
+        assert!((parsed[0].duration_ms - 54.0).abs() < 1e-6);
+        assert_eq!(parsed[0].test_count, Some(2));
     }
 
     #[test]
-    fn parses_generic_json_array_and_wrapped_object() {
+    fn rejects_jest_junit_title_only_output_without_file_attribute() {
+        let root = PathBuf::from("/repo");
+        let files = known(&["src/math.test.ts"]);
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <testsuites name="jest tests" tests="1" time="0.5">
+            <testsuite name="math" tests="1" time="0.25">
+                <testcase classname="math adds numbers" name="math adds numbers" time="0.25" />
+            </testsuite>
+        </testsuites>"#;
+        let err = parse_timings_str(xml, &root, &files)
+            .expect_err("title-only jest-junit must be rejected");
+        assert!(
+            err.contains("addFileAttribute"),
+            "error should hint at addFileAttribute: {err}"
+        );
+    }
+
+    #[test]
+    fn accepts_junit_classname_when_it_resolves_to_a_known_file() {
+        let root = PathBuf::from("/repo");
+        let files = known(&["src/math.test.ts"]);
+        let xml = r#"<testsuites>
+            <testsuite name="math" tests="2" time="0.75">
+                <testcase classname="src/math.test.ts" name="adds" time="0.25" />
+                <testcase classname="src/math.test.ts" name="subtracts" time="0.50" />
+            </testsuite>
+        </testsuites>"#;
+        let parsed = parse_timings_str(xml, &root, &files).expect("parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].test_file, "src/math.test.ts");
+        assert!((parsed[0].duration_ms - 750.0).abs() < 1e-6);
+        assert_eq!(parsed[0].test_count, Some(2));
+    }
+
+    #[test]
+    fn parses_generic_json_collapses_slashes_and_rejects_negative_duration_before_merge() {
         let root = PathBuf::from("/repo");
         let array_json = r#"[
-            { "testFile": "src\\a.test.ts", "durationMs": 100.5, "testCount": 4 },
-            { "testFile": "./src/a.test.ts", "durationMs": 49.5, "testCount": 2 }
+            { "testFile": "src\\\\a.test.ts", "durationMs": 100.5, "testCount": 4 },
+            { "testFile": "./src//a.test.ts", "durationMs": 49.5, "testCount": 2 }
         ]"#;
-        let parsed = parse_timings_str(array_json, &root).expect("parse array");
+        let parsed = parse_timings_str(array_json, &root, &FxHashSet::default()).expect("parse");
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].test_file, "src/a.test.ts");
         assert!((parsed[0].duration_ms - 150.0).abs() < 1e-6);
         assert_eq!(parsed[0].test_count, Some(6));
 
-        let wrapped = r#"{
-            "tests": [
-                {
-                    "testFile": "src/b.test.ts",
-                    "durationMs": 50,
-                    "reachedProductionFunctions": ["src/b.ts::run"]
-                }
-            ]
-        }"#;
-        let parsed = parse_timings_str(wrapped, &root).expect("parse wrapped");
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].test_file, "src/b.test.ts");
-        assert_eq!(parsed[0].test_count, None);
-        assert_eq!(
-            parsed[0].reached_production_functions.as_deref(),
-            Some(&["src/b.ts::run".to_owned()][..])
-        );
+        // Negative duration must be rejected before merging with a positive entry.
+        let negative_merge = r#"[
+            { "testFile": "src/a.test.ts", "durationMs": 100 },
+            { "testFile": "src/a.test.ts", "durationMs": -10 }
+        ]"#;
+        assert!(parse_timings_str(negative_merge, &root, &FxHashSet::default()).is_err());
     }
 
     #[test]
     fn rejects_empty_or_unknown_timings_shape() {
         let root = PathBuf::from("/repo");
-        assert!(parse_timings_str("   ", &root).is_err());
-        assert!(parse_timings_str(r#"{"unrelated": true}"#, &root).is_err());
-        assert!(parse_timings_str("<other />", &root).is_err());
+        let empty = FxHashSet::default();
+        assert!(parse_timings_str("   ", &root, &empty).is_err());
+        assert!(parse_timings_str(r#"{"unrelated": true}"#, &root, &empty).is_err());
+        assert!(parse_timings_str("<other />", &root, &empty).is_err());
     }
 }

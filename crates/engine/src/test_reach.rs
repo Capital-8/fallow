@@ -10,9 +10,28 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::core_backend::TestSideMatcher;
 use crate::module_graph::RetainedModuleGraph;
 
+/// Return the set of all repo-relative forward-slash module paths present in `graph`.
+#[must_use]
+pub fn graph_module_paths(
+    config: &ResolvedConfig,
+    graph: &RetainedModuleGraph,
+) -> FxHashSet<String> {
+    graph
+        .as_graph()
+        .modules()
+        .iter()
+        .map(|module| repo_relative_posix(&config.root, &module.path))
+        .collect()
+}
+
 /// Compute the sorted, deduplicated repo-relative production files transitively
 /// reachable from each requested test file via runtime, static, or dynamic
 /// imports in `graph`.
+///
+/// Only test files that exist in `graph` appear as keys in the returned map.
+/// A test file that exists in `graph` and reaches zero production modules is
+/// present with an empty `Vec`, keeping "in graph with zero reach" distinct
+/// from "not in graph".
 ///
 /// The test-side versus production boundary matches the `no-production-reach`
 /// detector: a file is a production module when its path does not match a
@@ -116,4 +135,74 @@ fn is_test_support_file_name(path: &Path) -> bool {
         || Path::new(&lower)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("mock") || ext.eq_ignore_ascii_case("stub"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::programmatic::{DeadCodeRetention, SessionDeadCode, run_dead_code};
+    use crate::session::AnalysisSession;
+    use fallow_config::{FallowConfig, OutputFormat};
+
+    #[test]
+    fn distinguishes_zero_reach_in_graph_from_missing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"reach-test","main":"src/index.ts","devDependencies":{"vitest":"3.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/index.ts"), "export { a } from './a';\n").unwrap();
+        std::fs::write(root.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(
+            root.join("src/test-helper.ts"),
+            "export { a } from './a';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/a.test.ts"),
+            "import { a } from './test-helper';\nconsole.log(a);\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/zero.test.ts"), "export const x = 1;\n").unwrap();
+
+        let config = FallowConfig::default().resolve(
+            root.to_path_buf(),
+            OutputFormat::Json,
+            1,
+            true,
+            true,
+            None,
+        );
+        let session = AnalysisSession::from_resolved_config(config.clone()).expect("session");
+        let artifacts = run_dead_code(SessionDeadCode {
+            session: &session,
+            retention: DeadCodeRetention::Graph,
+        })
+        .expect("analysis");
+        let graph = artifacts.graph.as_ref().expect("retained graph");
+
+        let paths = graph_module_paths(&config, graph);
+        assert!(paths.contains("src/a.test.ts"));
+        assert!(paths.contains("src/zero.test.ts"));
+        assert!(!paths.contains("src/missing.test.ts"));
+
+        let reach = compute_reached_production_files(
+            &config,
+            graph,
+            &[
+                "src/a.test.ts".to_owned(),
+                "src/zero.test.ts".to_owned(),
+                "src/missing.test.ts".to_owned(),
+            ],
+        );
+        assert_eq!(
+            reach.get("src/a.test.ts"),
+            Some(&vec!["src/a.ts".to_owned()])
+        );
+        assert_eq!(reach.get("src/zero.test.ts"), Some(&Vec::<String>::new()));
+        assert!(!reach.contains_key("src/missing.test.ts"));
+    }
 }

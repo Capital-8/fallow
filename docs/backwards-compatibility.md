@@ -1705,7 +1705,8 @@ for replacements. Hotspots, change coupling and change dispersion use
   Run `fallow security` separately. The `client-server-leak` rule defaults to `warn`.
   Neither bare `fallow` nor `fallow audit` includes security findings.
 - **Coverage**. The subcommands are `setup`, `analyze`, `upload-source-maps`,
-  `upload-inventory`, `upload-static-findings`, `review-packet` and `deployment-changes`.
+  `upload-inventory`, `upload-static-findings`, `upload-test-intelligence`,
+  `review-packet`, `deployment-changes` and `test-cost-report`.
   Use `--runtime-coverage <path>` with `analyze` for local data.
   Select cloud data with `--cloud`, `--runtime-coverage-cloud` or `FALLOW_RUNTIME_COVERAGE_SOURCE=cloud`.
   `FALLOW_API_KEY` alone does not select cloud data.
@@ -1722,7 +1723,7 @@ for replacements. Hotspots, change coupling and change dispersion use
   - Runtime coverage returns 4 for an unavailable, unverified or incompatible sidecar or an unexpected exit.
     Input preparation or parse errors return 5. Internal sidecar errors return 6.
     Network and cloud request failures return 7.
-  - `coverage upload-inventory` and `coverage upload-static-findings` return
+  - `coverage upload-inventory`, `coverage upload-static-findings` and `coverage upload-test-intelligence` return
     10 for invalid input or project state, 11 for oversized data and 12 for authentication or authorization failures.
     They return 13 for a server error (5xx), timeout (408), rate limit (429) or unreadable response.
     `coverage upload-source-maps` keeps the general meanings of 1, 2 and 7.

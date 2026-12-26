@@ -72,7 +72,6 @@ fn run_cli(args: &[&str], root: &Path) -> CommandOutput {
         .env("FALLOW_API_KEY", "fallow_live_test")
         .env("FALLOW_AGENT_SOURCE", "none")
         .env_remove("FALLOW_API_URL")
-        .env_remove("FALLOW_API_ENDPOINT")
         .env_remove("FALLOW_REPO");
     CommandOutput::from_process(cmd.output().expect("run fallow"))
 }
@@ -137,7 +136,7 @@ fn create_test_project() -> TempDir {
     )
     .unwrap();
 
-    // Mutation report JSON.
+    // Mutation report JSON (complete kill-matrix records).
     let mutation_json = serde_json::json!({
         "mutants": [
             {
@@ -145,13 +144,15 @@ fn create_test_project() -> TempDir {
                 "status": "killed",
                 "killed_by": "src/math.test.ts::computes",
                 "killing_tests": ["src/math.test.ts::computes"],
-                "covering_tests": ["src/math.test.ts::computes"]
+                "covering_tests": ["src/math.test.ts::computes"],
+                "kill_matrix_complete": true
             },
             {
                 "file": "src/helper.ts",
                 "status": "survived",
                 "killing_tests": [],
-                "covering_tests": ["src/math.test.ts::doubles"]
+                "covering_tests": ["src/math.test.ts::doubles"],
+                "kill_matrix_complete": true
             }
         ]
     });
@@ -492,5 +493,99 @@ fn coverage_test_cost_subcommands_refuse_unread_gate_options() {
         out.code, 2,
         "expected invalid input exit 2, got stderr={}",
         out.stderr
+    );
+}
+
+#[test]
+fn upload_test_intelligence_warns_and_skips_unmatched_timings() {
+    let project = create_test_project();
+    let mixed = project.path().join("mixed-timings.json");
+    std::fs::write(
+        &mixed,
+        r#"[
+            { "testFile": "src/math.test.ts", "durationMs": 120.0, "testCount": 2 },
+            { "testFile": "packages/other/missing.test.ts", "durationMs": 50.0, "testCount": 1 }
+        ]"#,
+    )
+    .unwrap();
+
+    let out = run_cli(
+        &[
+            "coverage",
+            "upload-test-intelligence",
+            "--timings",
+            mixed.to_str().unwrap(),
+            "--repo",
+            "acme/web",
+            "--commit-sha",
+            "abc1234",
+            "--dry-run",
+            "--format",
+            "json",
+        ],
+        project.path(),
+    );
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains("skipped 1 timing entry"),
+        "expected skipped warning on stderr, got: {}",
+        out.stderr
+    );
+    let json = parse_json(&out);
+    let tests = json["tests"].as_array().expect("tests array");
+    assert_eq!(tests.len(), 1);
+    assert_eq!(tests[0]["testFile"], "src/math.test.ts");
+}
+
+#[test]
+fn upload_test_intelligence_rejects_all_unmatched_and_empty_timings() {
+    let project = create_test_project();
+
+    let all_unmatched = project.path().join("unmatched.json");
+    std::fs::write(
+        &all_unmatched,
+        r#"[{ "testFile": "other/missing.test.ts", "durationMs": 50.0 }]"#,
+    )
+    .unwrap();
+    let out_unmatched = run_cli(
+        &[
+            "coverage",
+            "upload-test-intelligence",
+            "--timings",
+            all_unmatched.to_str().unwrap(),
+            "--repo",
+            "acme/web",
+            "--commit-sha",
+            "abc1234",
+            "--dry-run",
+        ],
+        project.path(),
+    );
+    assert_eq!(
+        out_unmatched.code, 10,
+        "expected validation exit 10 for all-unmatched timings, got stderr={}",
+        out_unmatched.stderr
+    );
+
+    let empty = project.path().join("empty.json");
+    std::fs::write(&empty, "[]").unwrap();
+    let out_empty = run_cli(
+        &[
+            "coverage",
+            "upload-test-intelligence",
+            "--timings",
+            empty.to_str().unwrap(),
+            "--repo",
+            "acme/web",
+            "--commit-sha",
+            "abc1234",
+            "--dry-run",
+        ],
+        project.path(),
+    );
+    assert_eq!(
+        out_empty.code, 10,
+        "expected validation exit 10 for empty timings, got stderr={}",
+        out_empty.stderr
     );
 }

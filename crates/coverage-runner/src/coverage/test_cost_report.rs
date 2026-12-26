@@ -16,14 +16,13 @@ use super::analyze::{emit_cloud_error, resolve_api_key, resolve_repo};
 use super::cloud_client::{CloudError, map_http_failure, url_encode_query_value};
 use super::cloud_transport::{self, CloudAuth, CloudBody, CloudOutcome, detected_agent_source};
 use super::upload_common::{format_count, url_encode_path_segment};
-use super::upload_test_intelligence::resolve_endpoint_override;
 use crate::report::colorize::Colorize as _;
 
 const MAX_SHA_LEN: usize = 64;
 const MAX_LIMIT: u16 = 5000;
 
 /// Valid quadrant filter values accepted by `GET /v1/coverage/:repo/test-cost-report`.
-pub const TEST_COST_QUADRANTS: &[&str] = &[
+const TEST_COST_QUADRANTS: &[&str] = &[
     "zero_reach",
     "high_cost_low_protection",
     "high_cost_high_protection",
@@ -56,7 +55,7 @@ impl fmt::Debug for TestCostReportArgs {
 }
 
 /// Dispatch `fallow coverage test-cost-report`.
-pub fn run(args: &TestCostReportArgs, ctx: &RunContext<'_>) -> ExitCode {
+pub(super) fn run(args: &TestCostReportArgs, ctx: &RunContext<'_>) -> ExitCode {
     match fetch_report(args, ctx.root) {
         Ok(value) => {
             if matches!(ctx.output, OutputFormat::Json) {
@@ -92,18 +91,22 @@ fn fetch_report(args: &TestCostReportArgs, root: &Path) -> Result<Value, CloudEr
         )));
     }
 
-    let endpoint_override = resolve_endpoint_override(args.api_endpoint.as_deref());
+    let endpoint_override = args
+        .api_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let auth = CloudAuth {
         api_key: resolve_api_key(
             args.api_key.as_deref(),
-            endpoint_override.as_deref(),
+            endpoint_override,
             CloudCommand::TestCostReport,
         )?,
         agent_source: detected_agent_source(),
     };
     let repo = resolve_repo(args.repo.as_deref(), root)?;
     let url = build_report_url(
-        endpoint_override.as_deref(),
+        endpoint_override,
         &repo,
         commit_sha.as_deref(),
         args.quadrant.as_deref(),

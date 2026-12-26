@@ -18980,7 +18980,7 @@
               "possible_values": [],
               "default": null,
               "env": null,
-              "help": "Override the Fallow Cloud API base URL. Defaults to `$FALLOW_API_ENDPOINT` or `$FALLOW_API_URL` if set",
+              "help": "Override the Fallow Cloud API base URL. Defaults to `$FALLOW_API_URL` if set",
               "long_help": null,
               "hidden": false,
               "hidden_in_short_help": false,
@@ -22248,7 +22248,7 @@
       "name": "FALLOW_API_RETRIES",
       "group": "ci",
       "default": "3",
-      "description": "Maximum HTTP attempts for review-comment reconciliation API calls and for each Fallow Cloud upload (coverage upload-inventory, upload-static-findings, and upload-source-maps). 1 turns off the retry (default 3)."
+      "description": "Maximum HTTP attempts for review-comment reconciliation API calls and for each Fallow Cloud upload (coverage upload-inventory, upload-static-findings, upload-test-intelligence, and upload-source-maps). 1 turns off the retry (default 3)."
     },
     {
       "name": "FALLOW_API_RETRY_DELAY",

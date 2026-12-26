@@ -5,7 +5,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use fallow_config::OutputFormat;
+use fallow_config::{OutputFormat, ResolvedConfig};
+use fallow_engine::module_graph::RetainedModuleGraph;
 use fallow_engine::programmatic::{DeadCodeRetention, SessionDeadCode, run_dead_code};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ const LOG_PREFIX: &str = "fallow coverage upload-test-intelligence";
 const MAX_TEST_FILES: usize = 20_000;
 const MAX_TOTAL_REACH_EDGES: usize = 200_000;
 const MAX_TESTS_JSON_BYTES: usize = 2 * 1024 * 1024;
-const MAX_TEST_FILE_LEN: usize = 1024;
+const MAX_PATH_LEN: usize = 1024;
 const MAX_DURATION_MS: f64 = 86_400_000.0;
 const MAX_REACHED_FILES_PER_TEST: usize = 2_000;
 const MAX_REACHED_FUNCTIONS_PER_TEST: usize = 5_000;
@@ -38,7 +39,7 @@ pub struct UploadTestIntelligenceArgs {
     pub mutation_report: Option<PathBuf>,
     /// Explicit API key. Overrides `$FALLOW_API_KEY`.
     pub api_key: Option<String>,
-    /// Explicit API endpoint base. Overrides `$FALLOW_API_ENDPOINT` and `$FALLOW_API_URL`.
+    /// Explicit API endpoint base. Overrides `$FALLOW_API_URL`.
     pub api_endpoint: Option<String>,
     /// Explicit repository identifier (`owner/repo`).
     pub repo: Option<String>,
@@ -115,7 +116,7 @@ struct TestIntelligenceResponseEnvelope {
 }
 
 /// Dispatch `fallow coverage upload-test-intelligence`.
-pub fn run(args: &UploadTestIntelligenceArgs, ctx: &RunContext<'_>) -> ExitCode {
+pub(super) fn run(args: &UploadTestIntelligenceArgs, ctx: &RunContext<'_>) -> ExitCode {
     match run_inner(args, ctx, &|| ctx.upload_test_intelligence_run()) {
         Ok(code) => code,
         Err(err) => err.into_exit(LOG_PREFIX, args.ignore_upload_errors),
@@ -130,7 +131,11 @@ fn run_inner(
     let repo = resolve_repo_id(args.repo.as_deref(), ctx.root).map_err(UploadError::Validation)?;
     let git_sha = upload_common::resolve_git_sha(args.commit_sha.as_deref(), ctx.root)
         .map_err(UploadError::Validation)?;
-    let endpoint_override = resolve_endpoint_override(args.api_endpoint.as_deref());
+    let endpoint_override = args
+        .api_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     upload_common::enforce_clean_worktree(
         LOG_PREFIX,
@@ -144,19 +149,38 @@ fn run_inner(
         ctx.root,
     )?;
 
-    let timings = test_timings::parse_timings_file(&args.timings, ctx.root)
-        .map_err(UploadError::Validation)?;
-    let test_files: Vec<String> = timings.iter().map(|t| t.test_file.clone()).collect();
-
     let run = resolve().map_err(UploadError::Validation)?;
-    let reach_map = compute_reach_map(&run, &test_files)?;
+    let (config, graph) = build_static_graph(&run)?;
+    let known_files = fallow_engine::test_reach::graph_module_paths(&config, &graph);
+
+    let timings = test_timings::parse_timings_file(&args.timings, ctx.root, &known_files)
+        .map_err(UploadError::Validation)?;
+    if timings.is_empty() {
+        return Err(UploadError::Validation(
+            "timings file contains no test entries; refusing to overwrite test intelligence with an empty report"
+                .to_owned(),
+        ));
+    }
+
+    let test_files: Vec<String> = timings.iter().map(|t| t.test_file.clone()).collect();
+    let reach_map =
+        fallow_engine::test_reach::compute_reached_production_files(&config, &graph, &test_files);
 
     let mutation_index = match args.mutation_report.as_deref() {
         Some(path) => Some(load_mutation_index(path, ctx.root)?),
         None => None,
     };
 
-    let entries = build_entries(timings, &reach_map, mutation_index.as_ref());
+    let (entries, unmatched) = build_entries(timings, &reach_map, mutation_index.as_ref());
+    warn_unmatched_timings(&unmatched);
+    if entries.is_empty() {
+        return Err(UploadError::Validation(format!(
+            "none of the {} test files in the timings report matched the static module graph. \
+             Check that paths are repo-relative to {} and not excluded by ignore rules.",
+            unmatched.len(),
+            ctx.root.display()
+        )));
+    }
     validate_entries(&entries)?;
 
     let payload = TestIntelligenceRequest {
@@ -169,20 +193,14 @@ fn run_inner(
             ctx,
             &repo,
             &git_sha,
-            endpoint_override.as_deref(),
+            endpoint_override,
             &payload,
         ));
     }
 
     let api_key =
         upload_common::resolve_api_key(args.api_key.as_deref()).map_err(UploadError::Validation)?;
-    let response = upload(
-        &repo,
-        endpoint_override.as_deref(),
-        &api_key,
-        &payload,
-        ctx.output,
-    )?;
+    let response = upload(&repo, endpoint_override, &api_key, &payload, ctx.output)?;
     if matches!(ctx.output, OutputFormat::Json) {
         return Ok(crate::report::emit_report_json(
             serde_json::to_value(&response)
@@ -192,6 +210,28 @@ fn run_inner(
         ));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn warn_unmatched_timings(unmatched: &[String]) {
+    if unmatched.is_empty() {
+        return;
+    }
+    let noun = if unmatched.len() == 1 {
+        "entry"
+    } else {
+        "entries"
+    };
+    let sample = unmatched
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    errln!(
+        "{LOG_PREFIX}: {}: skipped {} timing {noun} not found in the static module graph (e.g. {sample})",
+        "warning".yellow().bold(),
+        format_count(unmatched.len()),
+    );
 }
 
 fn resolve_repo_id(explicit: Option<&str>, root: &Path) -> Result<String, String> {
@@ -207,23 +247,9 @@ fn resolve_repo_id(explicit: Option<&str>, root: &Path) -> Result<String, String
     upload_common::resolve_project_id(None, root)
 }
 
-pub(super) fn resolve_endpoint_override(explicit: Option<&str>) -> Option<String> {
-    if let Some(val) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(val.to_owned());
-    }
-    std::env::var("FALLOW_API_ENDPOINT")
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-fn compute_reach_map(
+fn build_static_graph(
     run: &fallow_engine::resolved_run::ResolvedRun,
-    test_files: &[String],
-) -> Result<FxHashMap<String, Vec<String>>, UploadError> {
-    if test_files.is_empty() {
-        return Ok(FxHashMap::default());
-    }
+) -> Result<(ResolvedConfig, RetainedModuleGraph), UploadError> {
     let dead_code = upload_common::dead_code(run)?;
     let config = dead_code.config().clone();
     let session = dead_code.open_session();
@@ -232,17 +258,15 @@ fn compute_reach_map(
         retention: DeadCodeRetention::Graph,
     })
     .map_err(|err| UploadError::Validation(format!("static graph analysis failed: {err}")))?;
-    let Some(graph) = artifacts.graph.as_ref() else {
+    let Some(graph) = artifacts.graph else {
         return Err(UploadError::Validation(
             "static analysis did not retain the module graph".to_owned(),
         ));
     };
-    Ok(fallow_engine::test_reach::compute_reached_production_files(
-        &config, graph, test_files,
-    ))
+    Ok((config, graph))
 }
 
-/// Aggregated mutation outcomes for a single test file or production file.
+/// Aggregated mutation outcomes for a single test file from complete kill-matrix records.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct MutationCounts {
     killed: u64,
@@ -250,31 +274,19 @@ struct MutationCounts {
     total: u64,
 }
 
-impl MutationCounts {
-    fn add_assign(&mut self, other: Self) {
-        self.killed = self.killed.saturating_add(other.killed);
-        self.survived = self.survived.saturating_add(other.survived);
-        self.total = self.total.saturating_add(other.total);
-    }
-}
-
-/// Indexed mutation outcomes keyed both by direct test file attribution and by
-/// mutated production file path.
+/// Indexed mutation outcomes keyed by test file from complete kill-matrix mutants only.
 #[derive(Debug, Default)]
 struct MutationIndex {
     by_test_file: FxHashMap<String, MutationCounts>,
-    by_prod_file: FxHashMap<String, MutationCounts>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawMutationReport {
-    #[serde(default)]
     mutants: Vec<RawMutant>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawMutant {
-    file: String,
     status: String,
     #[serde(default)]
     killed_by: Option<String>,
@@ -282,6 +294,8 @@ struct RawMutant {
     killing_tests: Vec<String>,
     #[serde(default)]
     covering_tests: Vec<String>,
+    #[serde(default)]
+    kill_matrix_complete: bool,
 }
 
 fn load_mutation_index(path: &Path, root: &Path) -> Result<MutationIndex, UploadError> {
@@ -300,73 +314,48 @@ fn parse_mutation_index(content: &str, root: &Path) -> Result<MutationIndex, Str
     let mut index = MutationIndex::default();
 
     for mutant in &report.mutants {
-        let Some(outcome) = classify_mutant_status(&mutant.status) else {
+        if !mutant.kill_matrix_complete {
             continue;
-        };
-        let prod_file = normalize_repo_path(&mutant.file, root);
-        let prod_counts = index.by_prod_file.entry(prod_file).or_default();
-        prod_counts.total += 1;
-        match outcome {
-            ScoredOutcome::Killed => prod_counts.killed += 1,
-            ScoredOutcome::Survived => prod_counts.survived += 1,
         }
-        record_direct_test_attribution(mutant, outcome, root, &mut index.by_test_file);
+        if !matches!(mutant.status.as_str(), "killed" | "survived") {
+            continue;
+        }
+        record_direct_test_attribution(mutant, root, &mut index.by_test_file);
     }
 
     Ok(index)
 }
 
-#[derive(Clone, Copy)]
-enum ScoredOutcome {
-    Killed,
-    Survived,
-}
-
-fn classify_mutant_status(status: &str) -> Option<ScoredOutcome> {
-    match status {
-        "killed" | "timeout" => Some(ScoredOutcome::Killed),
-        "survived" | "no_coverage" => Some(ScoredOutcome::Survived),
-        _ => None,
-    }
-}
-
 fn record_direct_test_attribution(
     mutant: &RawMutant,
-    outcome: ScoredOutcome,
     root: &Path,
     by_test_file: &mut FxHashMap<String, MutationCounts>,
 ) {
-    let mut killers: FxHashSet<String> = FxHashSet::default();
-    if let Some(kb) = mutant.killed_by.as_deref()
-        && let Some(file) = extract_test_file_from_id(kb, root)
-    {
-        killers.insert(file);
-    }
-    for kt in &mutant.killing_tests {
-        if let Some(file) = extract_test_file_from_id(kt, root) {
-            killers.insert(file);
-        }
-    }
-
-    let mut covered: FxHashSet<String> = FxHashSet::default();
-    for ct in &mutant.covering_tests {
-        if let Some(file) = extract_test_file_from_id(ct, root) {
-            covered.insert(file);
-        }
-    }
+    let killers = collect_test_files(
+        mutant.killed_by.iter().chain(mutant.killing_tests.iter()),
+        root,
+    );
+    let mut covered = collect_test_files(mutant.covering_tests.iter(), root);
     covered.extend(killers.iter().cloned());
 
     for test_file in covered {
         let counts = by_test_file.entry(test_file.clone()).or_default();
         counts.total += 1;
-        let is_killer = killers.contains(&test_file)
-            || (matches!(outcome, ScoredOutcome::Killed) && mutant.status == "timeout");
-        if is_killer {
+        if killers.contains(&test_file) {
             counts.killed += 1;
-        } else if matches!(outcome, ScoredOutcome::Survived) {
+        } else {
             counts.survived += 1;
         }
     }
+}
+
+fn collect_test_files<'a>(
+    ids: impl IntoIterator<Item = &'a String>,
+    root: &Path,
+) -> FxHashSet<String> {
+    ids.into_iter()
+        .filter_map(|id| extract_test_file_from_id(id, root))
+        .collect()
 }
 
 /// Extract a repo-relative test file path from a mutation runner test ID such
@@ -397,47 +386,31 @@ fn build_entries(
     timings: Vec<ParsedTestTiming>,
     reach_map: &FxHashMap<String, Vec<String>>,
     mutation_index: Option<&MutationIndex>,
-) -> Vec<TestIntelligenceEntry> {
-    timings
-        .into_iter()
-        .map(|timing| {
-            let reached = reach_map
-                .get(&timing.test_file)
-                .cloned()
-                .unwrap_or_default();
-            let mutation_counts = mutation_index
-                .and_then(|idx| resolve_mutation_counts(&timing.test_file, &reached, idx));
-            TestIntelligenceEntry {
-                test_file: timing.test_file,
-                duration_ms: timing.duration_ms,
-                test_count: timing.test_count,
-                reached_production_files: reached,
-                reached_production_functions: timing.reached_production_functions,
-                mutants_killed: mutation_counts.map(|c| c.killed),
-                mutants_survived: mutation_counts.map(|c| c.survived),
-                mutants_total: mutation_counts.map(|c| c.total),
-            }
-        })
-        .collect()
-}
+) -> (Vec<TestIntelligenceEntry>, Vec<String>) {
+    let mut entries = Vec::with_capacity(timings.len());
+    let mut unmatched = Vec::new();
 
-fn resolve_mutation_counts(
-    test_file: &str,
-    reached_files: &[String],
-    index: &MutationIndex,
-) -> Option<MutationCounts> {
-    if let Some(&direct) = index.by_test_file.get(test_file)
-        && direct.total > 0
-    {
-        return Some(direct);
+    for timing in timings {
+        let Some(reached) = reach_map.get(&timing.test_file) else {
+            unmatched.push(timing.test_file);
+            continue;
+        };
+        let mutation_counts = mutation_index
+            .and_then(|idx| idx.by_test_file.get(&timing.test_file).copied())
+            .filter(|counts| counts.total > 0);
+        entries.push(TestIntelligenceEntry {
+            test_file: timing.test_file,
+            duration_ms: timing.duration_ms,
+            test_count: timing.test_count,
+            reached_production_files: reached.clone(),
+            reached_production_functions: timing.reached_production_functions,
+            mutants_killed: mutation_counts.map(|c| c.killed),
+            mutants_survived: mutation_counts.map(|c| c.survived),
+            mutants_total: mutation_counts.map(|c| c.total),
+        });
     }
-    let mut agg = MutationCounts::default();
-    for prod_file in reached_files {
-        if let Some(&counts) = index.by_prod_file.get(prod_file) {
-            agg.add_assign(counts);
-        }
-    }
-    if agg.total > 0 { Some(agg) } else { None }
+
+    (entries, unmatched)
 }
 
 fn validate_entries(entries: &[TestIntelligenceEntry]) -> Result<(), UploadError> {
@@ -485,7 +458,7 @@ fn validate_single_entry<'a>(
     entry: &'a TestIntelligenceEntry,
     seen_files: &mut FxHashSet<&'a str>,
 ) -> Result<(), UploadError> {
-    validate_test_file_path(&entry.test_file)?;
+    validate_clean_string(&entry.test_file, MAX_PATH_LEN, "testFile")?;
     if !seen_files.insert(&entry.test_file) {
         return Err(UploadError::Validation(format!(
             "duplicate testFile in upload: {}",
@@ -501,6 +474,13 @@ fn validate_single_entry<'a>(
             entry.test_file, entry.duration_ms
         )));
     }
+    validate_reached_files(entry)?;
+    validate_reached_functions(entry)?;
+    validate_mutation_fields(entry)?;
+    Ok(())
+}
+
+fn validate_reached_files(entry: &TestIntelligenceEntry) -> Result<(), UploadError> {
     if entry.reached_production_files.len() > MAX_REACHED_FILES_PER_TEST {
         return Err(UploadError::PayloadTooLarge(format!(
             "{} reaches {} production files, exceeds the per-test limit of {MAX_REACHED_FILES_PER_TEST}",
@@ -508,37 +488,43 @@ fn validate_single_entry<'a>(
             entry.reached_production_files.len()
         )));
     }
-    if let Some(funcs) = entry.reached_production_functions.as_ref() {
-        if funcs.len() > MAX_REACHED_FUNCTIONS_PER_TEST {
-            return Err(UploadError::PayloadTooLarge(format!(
-                "{} reaches {} production functions, exceeds the per-test limit of {MAX_REACHED_FUNCTIONS_PER_TEST}",
-                entry.test_file,
-                funcs.len()
-            )));
-        }
-        for func in funcs {
-            if func.is_empty() || func.len() > MAX_FUNCTION_NAME_LEN {
-                return Err(UploadError::Validation(format!(
-                    "reachedProductionFunctions entry for {} must be 1..={MAX_FUNCTION_NAME_LEN} chars",
-                    entry.test_file
-                )));
-            }
-        }
+    for path in &entry.reached_production_files {
+        validate_clean_string(path, MAX_PATH_LEN, "reachedProductionFiles entry")?;
     }
-    validate_mutation_fields(entry)?;
     Ok(())
 }
 
-fn validate_test_file_path(path: &str) -> Result<(), UploadError> {
-    if path.is_empty() || path.len() > MAX_TEST_FILE_LEN {
-        return Err(UploadError::Validation(format!(
-            "testFile must be 1..={MAX_TEST_FILE_LEN} chars, got length {}",
-            path.len()
+fn validate_reached_functions(entry: &TestIntelligenceEntry) -> Result<(), UploadError> {
+    let Some(funcs) = entry.reached_production_functions.as_ref() else {
+        return Ok(());
+    };
+    if funcs.len() > MAX_REACHED_FUNCTIONS_PER_TEST {
+        return Err(UploadError::PayloadTooLarge(format!(
+            "{} reaches {} production functions, exceeds the per-test limit of {MAX_REACHED_FUNCTIONS_PER_TEST}",
+            entry.test_file,
+            funcs.len()
         )));
     }
-    if path.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+    for func in funcs {
+        validate_clean_string(
+            func,
+            MAX_FUNCTION_NAME_LEN,
+            "reachedProductionFunctions entry",
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_clean_string(value: &str, max_len: usize, label: &str) -> Result<(), UploadError> {
+    if value.is_empty() || value.len() > max_len {
         return Err(UploadError::Validation(format!(
-            "testFile '{path}' contains control characters"
+            "{label} must be 1..={max_len} chars, got length {}",
+            value.len()
+        )));
+    }
+    if value.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+        return Err(UploadError::Validation(format!(
+            "{label} contains control characters"
         )));
     }
     Ok(())
@@ -713,34 +699,35 @@ mod tests {
     }
 
     #[test]
-    fn mutation_join_uses_direct_attribution_and_falls_back_to_reached_files() {
+    fn mutation_join_requires_complete_kill_matrix_and_skips_timeouts_and_incomplete() {
         let root = Path::new("/repo");
         let report_json = r#"{
             "mutants": [
                 {
-                    "file": "src/a.ts",
                     "status": "killed",
-                    "killed_by": "src/direct.test.ts::adds numbers",
-                    "killing_tests": ["src/direct.test.ts::adds numbers"],
-                    "covering_tests": ["src/direct.test.ts::adds numbers"]
+                    "killed_by": "src/complete.test.ts::adds numbers",
+                    "killing_tests": ["src/complete.test.ts::adds numbers"],
+                    "covering_tests": ["src/complete.test.ts::adds numbers", "src/other.test.ts::slow"],
+                    "kill_matrix_complete": true
                 },
                 {
-                    "file": "src/a.ts",
                     "status": "survived",
                     "killing_tests": [],
-                    "covering_tests": ["src/direct.test.ts::adds numbers"]
+                    "covering_tests": ["src/complete.test.ts::adds numbers"],
+                    "kill_matrix_complete": true
                 },
                 {
-                    "file": "src/b.ts",
+                    "status": "killed",
+                    "killed_by": "src/incomplete.test.ts::fast",
+                    "killing_tests": ["src/incomplete.test.ts::fast"],
+                    "covering_tests": ["src/incomplete.test.ts::fast", "src/incomplete_slow.test.ts::slow"],
+                    "kill_matrix_complete": false
+                },
+                {
                     "status": "timeout",
                     "killing_tests": [],
-                    "covering_tests": []
-                },
-                {
-                    "file": "src/b.ts",
-                    "status": "equivalent",
-                    "killing_tests": [],
-                    "covering_tests": []
+                    "covering_tests": ["src/timeout.test.ts::hangs"],
+                    "kill_matrix_complete": true
                 }
             ]
         }"#;
@@ -748,48 +735,89 @@ mod tests {
 
         let timings = vec![
             ParsedTestTiming {
-                test_file: "src/direct.test.ts".to_owned(),
+                test_file: "src/complete.test.ts".to_owned(),
                 duration_ms: 100.0,
                 test_count: Some(1),
                 reached_production_functions: None,
             },
             ParsedTestTiming {
-                test_file: "src/fallback.test.ts".to_owned(),
+                test_file: "src/other.test.ts".to_owned(),
                 duration_ms: 200.0,
-                test_count: Some(2),
+                test_count: Some(1),
                 reached_production_functions: None,
             },
             ParsedTestTiming {
-                test_file: "src/unmutated.test.ts".to_owned(),
+                test_file: "src/incomplete.test.ts".to_owned(),
                 duration_ms: 50.0,
+                test_count: Some(1),
+                reached_production_functions: None,
+            },
+            ParsedTestTiming {
+                test_file: "src/timeout.test.ts".to_owned(),
+                duration_ms: 500.0,
                 test_count: Some(1),
                 reached_production_functions: None,
             },
         ];
         let mut reach_map = FxHashMap::default();
-        reach_map.insert("src/direct.test.ts".to_owned(), vec!["src/a.ts".to_owned()]);
-        reach_map.insert(
-            "src/fallback.test.ts".to_owned(),
-            vec!["src/b.ts".to_owned()],
-        );
-        reach_map.insert(
-            "src/unmutated.test.ts".to_owned(),
-            vec!["src/c.ts".to_owned()],
-        );
+        for t in &timings {
+            reach_map.insert(t.test_file.clone(), vec!["src/a.ts".to_owned()]);
+        }
 
-        let entries = build_entries(timings, &reach_map, Some(&idx));
-        // Direct attribution for src/direct.test.ts: 1 killed, 1 survived, 2 total.
+        let (entries, unmatched) = build_entries(timings, &reach_map, Some(&idx));
+        assert!(unmatched.is_empty());
+
+        // Complete kill-matrix test: 1 killed, 1 survived, 2 total.
         assert_eq!(entries[0].mutants_killed, Some(1));
         assert_eq!(entries[0].mutants_survived, Some(1));
         assert_eq!(entries[0].mutants_total, Some(2));
-        // Fallback attribution for src/fallback.test.ts: 1 timeout (=killed), 0 survived, 1 total (equivalent skipped).
-        assert_eq!(entries[1].mutants_killed, Some(1));
-        assert_eq!(entries[1].mutants_survived, Some(0));
+
+        // Second test in complete kill matrix: ran and did not kill -> 0 killed, 1 survived, 1 total.
+        assert_eq!(entries[1].mutants_killed, Some(0));
+        assert_eq!(entries[1].mutants_survived, Some(1));
         assert_eq!(entries[1].mutants_total, Some(1));
-        // Missing mutation data stays None (never collapsed to 0).
+
+        // Incomplete kill-matrix mutant is ignored -> stays None (never collapsed to 0).
         assert_eq!(entries[2].mutants_killed, None);
         assert_eq!(entries[2].mutants_survived, None);
         assert_eq!(entries[2].mutants_total, None);
+
+        // Timeout is not credited as a kill -> stays None.
+        assert_eq!(entries[3].mutants_killed, None);
+        assert_eq!(entries[3].mutants_survived, None);
+        assert_eq!(entries[3].mutants_total, None);
+    }
+
+    #[test]
+    fn mutation_report_rejects_json_without_mutants_field() {
+        let root = Path::new("/repo");
+        assert!(parse_mutation_index(r#"{"name":"package"}"#, root).is_err());
+    }
+
+    #[test]
+    fn build_entries_skips_unmatched_and_preserves_in_graph_zero_reach() {
+        let timings = vec![
+            ParsedTestTiming {
+                test_file: "src/in-graph-zero.test.ts".to_owned(),
+                duration_ms: 10.0,
+                test_count: Some(1),
+                reached_production_functions: None,
+            },
+            ParsedTestTiming {
+                test_file: "other-checkout/missing.test.ts".to_owned(),
+                duration_ms: 20.0,
+                test_count: Some(1),
+                reached_production_functions: None,
+            },
+        ];
+        let mut reach_map = FxHashMap::default();
+        reach_map.insert("src/in-graph-zero.test.ts".to_owned(), Vec::new());
+
+        let (entries, unmatched) = build_entries(timings, &reach_map, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].test_file, "src/in-graph-zero.test.ts");
+        assert!(entries[0].reached_production_files.is_empty());
+        assert_eq!(unmatched, vec!["other-checkout/missing.test.ts".to_owned()]);
     }
 
     #[test]
@@ -800,6 +828,28 @@ mod tests {
         let bad_ctrl = sample_entry("src/a\x07.test.ts", 10.0);
         assert!(matches!(
             validate_entries(&[bad_ctrl]),
+            Err(UploadError::Validation(_))
+        ));
+
+        // Control char or over-length in reachedProductionFiles rejected.
+        let mut bad_reached = sample_entry("src/a.test.ts", 10.0);
+        bad_reached.reached_production_files = vec!["src/bad\x1f.ts".to_owned()];
+        assert!(matches!(
+            validate_entries(&[bad_reached]),
+            Err(UploadError::Validation(_))
+        ));
+        let mut long_reached = sample_entry("src/a.test.ts", 10.0);
+        long_reached.reached_production_files = vec!["a".repeat(MAX_PATH_LEN + 1)];
+        assert!(matches!(
+            validate_entries(&[long_reached]),
+            Err(UploadError::Validation(_))
+        ));
+
+        // Control char in reachedProductionFunctions rejected.
+        let mut bad_fn = sample_entry("src/a.test.ts", 10.0);
+        bad_fn.reached_production_functions = Some(vec!["src/a.ts::fn\x7f".to_owned()]);
+        assert!(matches!(
+            validate_entries(&[bad_fn]),
             Err(UploadError::Validation(_))
         ));
 

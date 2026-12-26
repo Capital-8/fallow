@@ -516,8 +516,7 @@ pub struct UploadTestIntelligenceArgs {
     #[arg(long, value_name = "KEY", help_heading = "Fallow Cloud")]
     pub api_key: Option<String>,
 
-    /// Override the Fallow Cloud API base URL. Defaults to `$FALLOW_API_ENDPOINT`
-    /// or `$FALLOW_API_URL` if set.
+    /// Override the Fallow Cloud API base URL. Defaults to `$FALLOW_API_URL` if set.
     #[arg(long, value_name = "URL", help_heading = "Fallow Cloud")]
     pub api_endpoint: Option<String>,
 
