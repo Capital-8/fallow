@@ -554,11 +554,23 @@ impl<'a> Gate<'a> {
     /// Block each function that the value surface of `file` exposes, also
     /// through namespace re-exports.
     fn block_surface(&mut self, file: FileId, reason: Abstain) {
+        let bindings = self
+            .input
+            .graph
+            .unique_export_bindings(file, ExportNamespace::Value);
+        for id in self.surface_functions(bindings) {
+            self.block(id, reason);
+        }
+    }
+
+    /// The functions that `bindings` name, also through a namespace export.
+    fn surface_functions(
+        &self,
+        bindings: impl IntoIterator<Item = EffectiveExportBinding>,
+    ) -> Vec<FnId> {
         let graph = self.input.graph;
-        let mut stack: Vec<_> = graph
-            .unique_export_bindings(file, ExportNamespace::Value)
-            .into_iter()
-            .collect();
+        let mut functions = Vec::new();
+        let mut stack: Vec<_> = bindings.into_iter().collect();
         let mut visited = FxHashSet::default();
         while let Some(binding) = stack.pop() {
             if !visited.insert(binding) {
@@ -567,9 +579,10 @@ impl<'a> Gate<'a> {
             if let Some(source) = binding.namespace_source() {
                 stack.extend(graph.unique_export_bindings(source, ExportNamespace::Value));
             } else if let Some(id) = self.binding_contract(binding) {
-                self.block(id, reason);
+                functions.push(id);
             }
         }
+        functions
     }
 
     /// The function contract that a unique export binding names.
